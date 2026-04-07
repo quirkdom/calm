@@ -94,7 +94,7 @@
   - [ ] Decide which logs belong on stderr vs LaunchAgent log files vs future structured logs.
   - [ ] Also need better messaging during that wait period (what's happeneing? Is a model being downloaded?)
 - [ ] Support custom instructions from users via config file.
-- [ ] Enable / Disable Thinking should be a configurable option.
+- [x] Enable / Disable Thinking should be a configurable option.
   - [x] With thinking enabled, we will need to handle <think> markers.
 - [ ] Fast model path should be configurable.
 

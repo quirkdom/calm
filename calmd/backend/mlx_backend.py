@@ -33,7 +33,6 @@ class MLXBackend(InferenceBackend):
         self._generate_step_fn: Callable[..., Any] | None = None
         self._make_prompt_cache_fn: Callable[..., Any] | None = None
         self.last_metrics: dict[str, Any] = {}
-        self._is_qwen35_model = False
         self._disable_prefix_cache = resolved_config.disable_prefix_cache
         self._max_kv_size = resolved_config.max_kv_size
         self.config = resolved_config
@@ -50,7 +49,6 @@ class MLXBackend(InferenceBackend):
         self._generate_fn = generate
         self._generate_step_fn = generate_step
         self._make_prompt_cache_fn = make_prompt_cache
-        self._is_qwen35_model = _is_qwen35_model(model_path)
 
     def unload_model(self) -> None:
         self.model = None
@@ -59,7 +57,6 @@ class MLXBackend(InferenceBackend):
         self._generate_step_fn = None
         self._make_prompt_cache_fn = None
         self.last_metrics = {}
-        self._is_qwen35_model = False
         gc.collect()
         clear_cache = getattr(mx, "clear_cache", None)
         if not callable(clear_cache):
@@ -176,7 +173,6 @@ class MLXBackend(InferenceBackend):
         elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
         self.last_metrics = {
             "inference_ms": elapsed_ms,
-            "model_family": "qwen3.5" if self._is_qwen35_model else "other",
             "thinking_enabled": self.config.enable_thinking,
         }
         if prefill_response:
@@ -295,13 +291,6 @@ def _make_sampler_from_params(params: dict[str, Any]) -> Any:
         top_k=top_k,
         min_p=min_p,
     )
-
-
-def _is_qwen35_model(model_path: str) -> bool:
-    normalized = model_path.lower().replace("-", "").replace("_", "")
-    return "qwen3.5" in model_path.lower() or "qwen35" in normalized
-
-
 def _common_prefix_len(a: list[int], b: list[int]) -> int:
     n = min(len(a), len(b))
     idx = 0
