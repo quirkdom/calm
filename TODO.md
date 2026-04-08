@@ -88,11 +88,11 @@
 - [ ] Detect commands in text / analysis output and offer to run them.
 - [x] Improve prompt to give outputs in json format, and update daemon parsing logic. See [PROMPT.md](PROMPT.md)
 - [ ] Add command sanity validation (e.g. check if flags are correct for MacOS versions of the tools). See [SPEC.md](SPEC.md)
-- [ ] Default wait timeout needs to be revisited; currently set to 300s. For initial startup, model download can take much longer and subsequent model loads are much faster (< 10s)
+- [x] Default wait timeout needs to be revisited; currently set to 300s. For initial startup, model download can take much longer and subsequent model loads are much faster (< 10s)
 - [ ] Formalize logging for both `calm` and `calmd`.
   - [ ] Replace ad hoc debug prints/env checks with a shared logging setup and explicit log levels.
   - [ ] Decide which logs belong on stderr vs LaunchAgent log files vs future structured logs.
-  - [ ] Also need better messaging during that wait period (what's happeneing? Is a model being downloaded?)
+  - [x] Also need better messaging during that wait period (what's happeneing? Is a model being downloaded?)
 - [ ] Support custom instructions from users via config file.
 - [x] Enable / Disable Thinking should be a configurable option.
   - [x] With thinking enabled, we will need to handle <think> markers.
