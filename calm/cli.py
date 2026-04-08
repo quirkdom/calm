@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -385,6 +386,18 @@ def make_request(payload: dict, ensure_running: bool = True) -> dict:
     if ensure_running:
         ensure_daemon_running()
 
+    preflight_health = _check_daemon_health()
+    if (
+        debug_enabled()
+        and preflight_health is not None
+        and preflight_health.get("model_status") == "offloaded"
+    ):
+        return _make_request_with_reload_trace(payload, config)
+
+    return _perform_request(payload, config)
+
+
+def _perform_request(payload: dict, config) -> dict:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.connect(str(config.socket_path))
         client.sendall((json.dumps(payload) + "\n").encode("utf-8"))
@@ -464,31 +477,48 @@ def ensure_daemon_running() -> None:
 
     last_note = 0.0
     last_status = ""
+    trace = _LoadTrace(trigger="startup") if debug_enabled() else None
     if health is None:
         startup_note = start_calmd(skip_warmup=True)
         print(f"waiting for calmd ({startup_note})...", file=sys.stderr)
         last_note = time.time()
         last_status = "starting"
 
-    deadline = time.time() + config.wait_timeout_secs
-    while time.time() < deadline:
+    remaining_budget = config.wait_timeout_secs
+    last_tick = time.monotonic()
+    poll_interval: float | None = None
+    while remaining_budget > 0:
         health = _check_daemon_health()
+        if trace is not None:
+            trace.observe(health)
         if health and health.get("status") in ("ready", "warming_up"):
+            if trace is not None:
+                debug_log(trace.finish(health))
             return
         if health and health.get("status") == "error":
+            if trace is not None:
+                debug_log(trace.finish(health))
             message = health.get("message", "calmd failed to initialize")
             raise RuntimeError(f"calmd failed to initialize: {message}")
         now = time.time()
-        status = health.get("status", "starting") if health else "starting"
+        status = _format_daemon_wait_status(health)
         if now - last_note >= 5.0 or status != last_status:
             print(f"waiting for calmd ({status})...", file=sys.stderr)
             last_note = now
             last_status = status
-        time.sleep(0.05)
+        current_tick = time.monotonic()
+        if not _download_in_progress(health):
+            remaining_budget -= current_tick - last_tick
+        last_tick = current_tick
+        poll_interval = _next_startup_poll_interval(
+            health,
+            previous_interval=poll_interval,
+        )
+        time.sleep(poll_interval)
 
     raise RuntimeError(
         f"calmd not ready after {int(config.wait_timeout_secs)}s; "
-        "set CALMD_WAIT_TIMEOUT_SECS to increase wait duration"
+        "model download time is excluded; use CALMD_WAIT_TIMEOUT_SECS or set `wait_timeout_secs` in config file to increase wait duration"
     )
 
 
@@ -522,6 +552,123 @@ def _check_daemon_health() -> dict | None:
         return None
     except json.JSONDecodeError:
         return {"status": "initializing", "message": "invalid health response"}
+
+
+def _format_daemon_wait_status(health: dict | None) -> str:
+    if not health:
+        return "starting"
+
+    message = health.get("message")
+    if isinstance(message, str) and message.strip():
+        return message.strip()
+
+    return str(health.get("status", "starting"))
+
+
+def _download_in_progress(health: dict | None) -> bool:
+    if not health:
+        return False
+    return health.get("init_phase") == "downloading"
+
+
+def _next_startup_poll_interval(
+    health: dict | None,
+    *,
+    previous_interval: float | None,
+) -> float:
+    if _download_in_progress(health):
+        return 0.5
+    return max(0.05, previous_interval * 0.8) if previous_interval else 0.5
+
+
+def _phase_from_health(health: dict | None) -> str | None:
+    if not health:
+        return None
+    status = health.get("status")
+    if status == "warming_up":
+        return "warmup"
+    init_phase = health.get("init_phase")
+    if init_phase == "downloading":
+        return "download"
+    if init_phase == "loading_cached":
+        return "load_cached"
+    if init_phase == "loading_local":
+        return "load_local"
+    if init_phase == "initializing_model":
+        return "init"
+    return None
+
+
+class _LoadTrace:
+    def __init__(self, trigger: str) -> None:
+        self.trigger = trigger
+        self.started_at = time.monotonic()
+        self.last_at = self.started_at
+        self.last_phase: str | None = None
+        self.phase_ms: dict[str, float] = {}
+
+    def observe(self, health: dict | None) -> None:
+        now = time.monotonic()
+        if self.last_phase is not None:
+            self.phase_ms[self.last_phase] = (
+                self.phase_ms.get(self.last_phase, 0.0) + (now - self.last_at) * 1000
+            )
+        self.last_at = now
+        self.last_phase = _phase_from_health(health)
+
+    def finish(self, health: dict | None) -> str:
+        self.observe(health)
+        parts = [f"load_cycle trigger={self.trigger}"]
+        for label in ("download", "load_cached", "load_local", "init", "warmup"):
+            if label in self.phase_ms:
+                parts.append(f"{label}_ms={int(self.phase_ms[label])}")
+        total_ms = int((time.monotonic() - self.started_at) * 1000)
+        parts.append(f"total_ms={total_ms}")
+        if health is not None:
+            parts.append(f"status={health.get('status', 'unknown')}")
+        return " ".join(parts)
+
+
+def _make_request_with_reload_trace(payload: dict, config) -> dict:
+    result: dict[str, dict] = {}
+    error: dict[str, Exception] = {}
+    done = threading.Event()
+
+    def _worker() -> None:
+        try:
+            result["response"] = _perform_request(payload, config)
+        except Exception as exc:
+            error["exc"] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    trace = _LoadTrace(trigger="reload_after_offload")
+    thread.start()
+
+    health = None
+    for _ in range(25):
+        health = _check_daemon_health()
+        trace.observe(health)
+        if _phase_from_health(health) is not None or done.is_set():
+            break
+        if done.wait(timeout=0.01):
+            break
+
+    poll_interval = 0.05
+    while not done.wait(timeout=poll_interval):
+        health = _check_daemon_health()
+        trace.observe(health)
+        poll_interval = _next_startup_poll_interval(
+            health,
+            previous_interval=poll_interval,
+        )
+
+    final_health = _check_daemon_health()
+    debug_log(trace.finish(final_health))
+    if "exc" in error:
+        raise error["exc"]
+    return result["response"]
 
 
 def start_calmd(skip_warmup: bool = False) -> str:
