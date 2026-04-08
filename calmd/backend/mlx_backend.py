@@ -291,6 +291,8 @@ def _make_sampler_from_params(params: dict[str, Any]) -> Any:
         top_k=top_k,
         min_p=min_p,
     )
+
+
 def _common_prefix_len(a: list[int], b: list[int]) -> int:
     n = min(len(a), len(b))
     idx = 0

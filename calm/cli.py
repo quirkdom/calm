@@ -15,6 +15,7 @@ from pathlib import Path
 from calm.config import load_calm_cli_config
 from calm.platform_support import ensure_supported_runtime
 from calm.service import (
+    LOG_DIR,
     ManagedService,
     debug_enabled,
     debug_log,
@@ -558,15 +559,18 @@ def start_calmd(skip_warmup: bool = False) -> str:
         env["CALMD_SKIP_WARMUP"] = "1"
 
     debug_log(f"starting unmanaged calmd cmd={cmd!r} skip_warmup={skip_warmup}")
-    subprocess.Popen(
-        cmd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        close_fds=True,
-    )
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with (LOG_DIR / "calmd.stdout.log").open("ab") as stdout_log:
+        with (LOG_DIR / "calmd.stderr.log").open("ab") as stderr_log:
+            subprocess.Popen(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout_log,
+                stderr=stderr_log,
+                start_new_session=True,
+                close_fds=True,
+            )
     debug_log(
         f"unmanaged start launched cmd={cmd!r} elapsed_ms={int((time.monotonic() - started_at) * 1000)}"
     )

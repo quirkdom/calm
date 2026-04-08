@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import calm.cli
@@ -37,3 +38,26 @@ def test_edit_command_failure(mock_run):
     mock_run.return_value = MagicMock(returncode=1)
     result = calm.cli.edit_command("original command")
     assert result is None
+
+
+@patch("subprocess.Popen")
+def test_start_calmd_unmanaged_logs_to_library_logs(
+    mock_popen, monkeypatch, tmp_path: Path
+):
+    monkeypatch.setattr(calm.cli, "find_homebrew_service", lambda: None)
+    monkeypatch.setattr(calm.cli, "find_custom_service", lambda: None)
+    monkeypatch.setattr(calm.cli, "LOG_DIR", tmp_path / "Logs" / "calmd")
+
+    calm.cli.start_calmd(skip_warmup=True)
+
+    mock_popen.assert_called_once()
+    _, kwargs = mock_popen.call_args
+    assert kwargs["stdin"] is calm.cli.subprocess.DEVNULL
+    assert (
+        Path(kwargs["stdout"].name) == tmp_path / "Logs" / "calmd" / "calmd.stdout.log"
+    )
+    assert (
+        Path(kwargs["stderr"].name) == tmp_path / "Logs" / "calmd" / "calmd.stderr.log"
+    )
+    assert kwargs["stdout"].mode == "ab"
+    assert kwargs["stderr"].mode == "ab"
