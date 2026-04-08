@@ -7,7 +7,7 @@ resolution-markers = [
 ]
 
 [options]
-exclude-newer = "2026-04-01T04:36:42.899753Z"
+exclude-newer = "2026-04-01T05:37:23.327497Z"
 exclude-newer-span = "P7D"
 
 [[package]]
@@ -47,7 +47,7 @@ wheels = [
 
 [[package]]
 name = "calm-cli"
-version = "0.4.2"
+version = "0.4.3"
 source = { editable = "." }
 dependencies = [
     { name = "mlx-lm" },
