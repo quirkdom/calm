@@ -121,7 +121,7 @@ Per-key precedence is: CLI flag > environment variable > config file > hardcoded
 socket_path = "~/.cache/calmd/socket"
 
 [cli]
-wait_timeout_secs = 300
+wait_timeout_secs = 30
 shutdown_timeout_secs = 2
 
 [daemon]

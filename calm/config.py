@@ -9,7 +9,7 @@ from typing import Any
 import tomllib
 
 DEFAULT_SOCKET_PATH = "~/.cache/calmd/socket"
-DEFAULT_WAIT_TIMEOUT_SECS = 300
+DEFAULT_WAIT_TIMEOUT_SECS = 30
 DEFAULT_SHUTDOWN_TIMEOUT_SECS = 2
 DEFAULT_MODEL_PATH = "mlx-community/Qwen3.5-9B-OptiQ-4bit"
 FAST_MODEL_PATH = "mlx-community/Qwen3.5-4B-OptiQ-4bit"
