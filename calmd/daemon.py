@@ -21,6 +21,7 @@ from calm.config import (
 from calm.platform_support import ensure_supported_runtime
 
 from .backend.interface import InferenceBackend
+from .backend.model_resolver import resolve_load_target
 from .prompts import (
     SMART_MODE_SYSTEM_PROMPT,
     render_smart_prompt,
@@ -42,6 +43,8 @@ class CalmdServer:
         self.backend: InferenceBackend | None = None
         self.smart_base_state: Any | None = None
         self._load_error: str | None = None
+        self._load_message: str | None = None
+        self._load_phase = "initializing"
         self._warmup_error: str | None = None
         self._ready = False
         self._model_loaded = False
@@ -68,7 +71,13 @@ class CalmdServer:
 
         try:
             backend = MLXBackend(config=self.config)
-            backend.load_model(model_path)
+            load_target, load_message = resolve_load_target(model_path)
+            source_phase = _load_phase_from_message(load_message)
+            with self._state_cv:
+                self._load_message = load_message
+                self._load_phase = source_phase
+                self._state_cv.notify_all()
+            backend.load_model(load_target)
             self._log("mlx_lm backend loaded")
             return backend
         except Exception as exc:
@@ -79,7 +88,13 @@ class CalmdServer:
                 )
                 self._log("OOM detected, retrying fast model")
                 backend = MLXBackend(config=self.config)
-                backend.load_model(FAST_MODEL_PATH)
+                load_target, load_message = resolve_load_target(FAST_MODEL_PATH)
+                source_phase = _load_phase_from_message(load_message)
+                with self._state_cv:
+                    self._load_message = load_message
+                    self._load_phase = source_phase
+                    self._state_cv.notify_all()
+                backend.load_model(load_target)
                 self.model_path = FAST_MODEL_PATH
                 self._log("mlx_lm fast backend loaded")
                 return backend
@@ -100,6 +115,8 @@ class CalmdServer:
         self._ready = False
         self._offloaded = False
         self._load_error = None
+        self._load_message = f"initializing {self.model_path}"
+        self._load_phase = "initializing"
         self._warmup_error = None
         self._warmup_status = "pending"
 
@@ -116,6 +133,8 @@ class CalmdServer:
         self._warmup_status = "skipped" if self._load_skip_warmup else "in_progress"
         self._ready = self._load_skip_warmup
         self._load_error = None
+        self._load_message = f"loaded {self.model_path}"
+        self._load_phase = "loaded"
         self._warmup_error = None
         self._last_activity_at = time.monotonic()
 
@@ -127,6 +146,8 @@ class CalmdServer:
         self._ready = False
         self._offloaded = False
         self._load_error = message
+        self._load_message = None
+        self._load_phase = "error"
         if fatal:
             self._fatal_error = message
 
@@ -148,6 +169,8 @@ class CalmdServer:
         self._model_loaded = False
         self._ready = False
         self._offloaded = True
+        self._load_message = None
+        self._load_phase = "offloaded"
         self._warmup_status = "pending"
         self._warmup_error = None
 
@@ -161,6 +184,10 @@ class CalmdServer:
     def _load_backend(self) -> None:
         try:
             backend = self._init_backend(self.model_path)
+            with self._state_cv:
+                self._load_message = f"initializing {self.model_path}"
+                self._load_phase = "initializing_model"
+                self._state_cv.notify_all()
             smart_base_state = backend.build_base_state(SMART_MODE_SYSTEM_PROMPT)
             with self._state_cv:
                 self._mark_loaded_locked(backend, smart_base_state)
@@ -645,6 +672,7 @@ class CalmdServer:
                     "status": "ready",
                     "message": "ready (model offloaded)",
                     "model_status": "offloaded",
+                    "init_phase": "offloaded",
                     "warmup_status": "pending",
                     "accepting_requests": True,
                 }
@@ -654,6 +682,7 @@ class CalmdServer:
                     "status": "ready",
                     "message": "ready",
                     "model_status": "loaded",
+                    "init_phase": "loaded",
                     "warmup_status": self._warmup_status,
                     "warmup_error": self._warmup_error,
                     "accepting_requests": True,
@@ -664,14 +693,22 @@ class CalmdServer:
                     "status": "warming_up",
                     "message": "model loaded; warmup in progress",
                     "model_status": "loaded",
+                    "init_phase": "warming_up",
                     "warmup_status": self._warmup_status,
                     "accepting_requests": False,
                 }
             return {
                 "type": "status",
                 "status": "initializing",
-                "message": "model loading" if self._loading else "model initializing",
+                "message": self._load_message
+                or (
+                    f"loading {self.model_path}"
+                    if self._loading
+                    else f"initializing {self.model_path}"
+                ),
                 "model_status": "loading" if self._loading else "not_loaded",
+                "model_path": self.model_path,
+                "init_phase": self._load_phase,
                 "warmup_status": self._warmup_status,
                 "accepting_requests": False,
             }
@@ -696,10 +733,7 @@ class CalmdServer:
             if thinking_enabled is not None
             else ""
         )
-        self._log(
-            f"{mode} inference_ms={inference_ms} "
-            f"model_family={metrics.get('model_family', 'unknown')}{thinking_flag}"
-        )
+        self._log(f"{mode} inference_ms={inference_ms}{thinking_flag}")
 
 
 def _parse_smart_tags(raw: str) -> dict[str, Any]:
@@ -770,6 +804,20 @@ def _sanitize_model_text(text: str) -> str:
         flags=re.IGNORECASE,
     )
     return cleaned.strip()
+
+
+def _load_phase_from_message(message: str) -> str:
+    if message.startswith("downloading "):
+        return "downloading"
+    if message.startswith("loading cached "):
+        return "loading_cached"
+    if message.startswith("loading local "):
+        return "loading_local"
+    if message.startswith("initializing "):
+        return "initializing_model"
+    if message.startswith("loaded "):
+        return "loaded"
+    return "initializing"
 
 
 def _is_oom_error(exc: Exception) -> bool:
