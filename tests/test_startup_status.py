@@ -120,7 +120,7 @@ def test_resolve_load_target_prefers_cached_snapshot(monkeypatch) -> None:
     cached_path = Path("/tmp/hf-cache/model-snapshot")
 
     monkeypatch.setattr(
-        "calmd.backend.model_resolver._hf_repo_to_path",
+        "mlx_lm.utils.hf_repo_to_path",
         lambda repo_id: cached_path,
     )
 
@@ -132,7 +132,7 @@ def test_resolve_load_target_prefers_cached_snapshot(monkeypatch) -> None:
 
 def test_resolve_load_target_reports_download_when_cache_miss(monkeypatch) -> None:
     monkeypatch.setattr(
-        "calmd.backend.model_resolver._hf_repo_to_path",
+        "mlx_lm.utils.hf_repo_to_path",
         lambda repo_id: (_ for _ in ()).throw(FileNotFoundError("missing")),
     )
 
