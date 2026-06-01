@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -9,8 +10,9 @@ import socket
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from calm.config import (
     DEFAULT_MODEL_PATH,
@@ -30,6 +32,7 @@ from .prompts import (
 MAX_AUTO_RECOVERIES = 3
 FATAL_EXIT_GRACE_SECS = 0.5
 CONTROL_EXIT_DELAY_SECS = 0.05
+T = TypeVar("T")
 
 
 class CalmdServer:
@@ -54,6 +57,14 @@ class CalmdServer:
         self._state_lock = threading.Lock()
         self._state_cv = threading.Condition(self._state_lock)
         self._backend_lock = threading.Lock()
+
+        # Temporary workaround for mlx-lm stream/thread affinity bugs: keep all MLX work on one thread until upstream handles thread-local streams.
+        # TODO: Revisit once https://github.com/ml-explore/mlx-lm/pull/1275 is merged.
+        self._backend_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="calmd-mlx",
+        )
+
         self._server_socket: socket.socket | None = None
         self._skip_warmup = self.config.skip_warmup
         self._load_skip_warmup = self._skip_warmup
@@ -101,6 +112,9 @@ class CalmdServer:
             raise RuntimeError(
                 f"failed to load backend for {model_path}: {exc}"
             ) from exc
+
+    def _run_backend_task(self, func: Callable[[], T]) -> T:
+        return self._backend_executor.submit(func).result()
 
     def _start_background_load(self, on_demand: bool = False) -> None:
         with self._state_cv:
@@ -183,12 +197,16 @@ class CalmdServer:
 
     def _load_backend(self) -> None:
         try:
-            backend = self._init_backend(self.model_path)
+            backend = self._run_backend_task(
+                lambda: self._init_backend(self.model_path)
+            )
             with self._state_cv:
                 self._load_message = f"initializing {self.model_path}"
                 self._load_phase = "initializing_model"
                 self._state_cv.notify_all()
-            smart_base_state = backend.build_base_state(SMART_MODE_SYSTEM_PROMPT)
+            smart_base_state = self._run_backend_task(
+                lambda: backend.build_base_state(SMART_MODE_SYSTEM_PROMPT)
+            )
             with self._state_cv:
                 self._mark_loaded_locked(backend, smart_base_state)
                 self._state_cv.notify_all()
@@ -226,27 +244,8 @@ class CalmdServer:
 
         try:
             with self._backend_lock:
-                smart_state = backend.clone_state(smart_base_state)
-                backend.prefill(
-                    smart_state,
-                    render_smart_prompt(
-                        query="list files in current directory",
-                        stdin_text=None,
-                        history=None,
-                        shell="zsh",
-                        cwd=os.getcwd(),
-                        os_name=os.uname().sysname,
-                        stdout_isatty=True,
-                    ),
-                )
-                backend.generate_completion(
-                    smart_state,
-                    {
-                        "max_tokens": 1,
-                        "temperature": 0.0,
-                        "stop": ["\n\n", "<|endoftext|>", "<|im_start|>"],
-                        "verbose": False,
-                    },
+                self._run_backend_task(
+                    lambda: self._run_warmup_inference(backend, smart_base_state)
                 )
             with self._state_cv:
                 self._mark_warmup_complete_locked()
@@ -257,6 +256,32 @@ class CalmdServer:
                 self._mark_warmup_failed_locked(str(exc))
                 self._state_cv.notify_all()
             self._log(f"warmup skipped due to error: {exc}")
+
+    def _run_warmup_inference(
+        self, backend: InferenceBackend, smart_base_state: Any
+    ) -> None:
+        smart_state = backend.clone_state(smart_base_state)
+        backend.prefill(
+            smart_state,
+            render_smart_prompt(
+                query="list files in current directory",
+                stdin_text=None,
+                history=None,
+                shell="zsh",
+                cwd=os.getcwd(),
+                os_name=os.uname().sysname,
+                stdout_isatty=True,
+            ),
+        )
+        backend.generate_completion(
+            smart_state,
+            {
+                "max_tokens": 1,
+                "temperature": 0.0,
+                "stop": ["\n\n", "<|endoftext|>", "<|im_start|>"],
+                "verbose": False,
+            },
+        )
 
     def run(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
@@ -303,6 +328,7 @@ class CalmdServer:
             self._server_socket = None
         if self.socket_path.exists():
             self.socket_path.unlink()
+        self._backend_executor.shutdown(wait=False, cancel_futures=True)
 
     def _idle_offload_loop(self) -> None:
         while True:
@@ -356,7 +382,7 @@ class CalmdServer:
             self._state_cv.notify_all()
         if backend is not None:
             try:
-                backend.unload_model()
+                self._run_backend_task(backend.unload_model)
             except Exception as exc:
                 self._log(f"failed to unload backend cleanly: {exc}")
         self._log(f"model offloaded ({reason})")
@@ -536,7 +562,6 @@ class CalmdServer:
                 "status": "initializing",
                 "message": "Model is still loading",
             }
-        state = backend.clone_state(smart_base_state)
         prompt = render_smart_prompt(
             query=req["query"],
             stdin_text=req.get("stdin"),
@@ -552,9 +577,11 @@ class CalmdServer:
         prefill_response = (
             "[TYPE:" if not self.config.disable_prefill_completion else None
         )
-        with self._backend_lock:
+
+        def _generate() -> tuple[str, dict[str, Any]]:
+            state = backend.clone_state(smart_base_state)
             backend.prefill(state, prompt)
-            raw = backend.generate_completion(
+            raw_output = backend.generate_completion(
                 state,
                 {
                     "max_tokens": 2048 if self.config.enable_thinking else 256,
@@ -584,7 +611,12 @@ class CalmdServer:
                 },
                 prefill_response=prefill_response,
             )
-        self._log_inference_metrics(backend, mode="smart")
+            metrics = dict(getattr(backend, "last_metrics", {}) or {})
+            return raw_output, metrics
+
+        with self._backend_lock:
+            raw, metrics = self._run_backend_task(_generate)
+        self._log_inference_metrics(metrics, mode="smart")
         self._log(f"raw model output (smart):\n{raw}")
         parsed = _parse_smart_tags(raw)
         self._log(f"parsed output (smart):\n{parsed}")
@@ -598,7 +630,7 @@ class CalmdServer:
         if req.get("include_raw"):
             response["raw_output"] = raw
         if req.get("include_metrics"):
-            response["metrics"] = dict(getattr(backend, "last_metrics", {}) or {})
+            response["metrics"] = metrics
         return response
 
     def _handle_control_request(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -718,10 +750,9 @@ class CalmdServer:
             return
         print(f"[calmd] {message}", file=sys.stderr, flush=True)
 
-    def _log_inference_metrics(self, backend: Any, mode: str) -> None:
+    def _log_inference_metrics(self, metrics: Any, mode: str) -> None:
         if not self.verbose:
             return
-        metrics = getattr(backend, "last_metrics", None)
         if not isinstance(metrics, dict):
             return
         inference_ms = metrics.get("inference_ms")
